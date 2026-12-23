@@ -176,9 +176,12 @@ jobs:
         run: |
           set -euo pipefail
           # drivers/Kconfig sources drivers/kernelsu/Kconfig unconditionally.
+          # The tree ships drivers/kernelsu as a dangling symlink, which makes
+          # a plain mkdir fail with "File exists".
           if [ -e drivers/kernelsu/Kconfig ]; then
             exit 0
           fi
+          rm -rf drivers/kernelsu
           mkdir -p drivers/kernelsu
           printf 'config KSU\n\ttristate "KernelSU"\n' > drivers/kernelsu/Kconfig
           printf 'obj-$(CONFIG_KSU) += kernelsu.o\n' > drivers/kernelsu/Makefile
