@@ -162,10 +162,26 @@ jobs:
               ;;
           esac
           echo "Integrating ${KSU_VARIANT} @ ${REF}"
+          # This tree already sources drivers/kernelsu/Kconfig. setup.sh appends
+          # that line again, which kconfig then rejects as a duplicate source.
+          sed -i '/drivers\/kernelsu\/Kconfig/d' drivers/Kconfig
+          sed -i '/kernelsu\//d' drivers/Makefile
           curl -LSs "${URL}" | bash -s "${REF}"
           test -e drivers/kernelsu/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig
           grep -q 'kernelsu' drivers/Makefile
+
+      - name: Stub KernelSU when not integrated
+        if: inputs.root_mode == 'apatch' || inputs.root_mode == 'none' || inputs.ksu_variant == 'none'
+        run: |
+          set -euo pipefail
+          # drivers/Kconfig sources drivers/kernelsu/Kconfig unconditionally.
+          if [ -e drivers/kernelsu/Kconfig ]; then
+            exit 0
+          fi
+          mkdir -p drivers/kernelsu
+          printf 'config KSU\n\ttristate "KernelSU"\n' > drivers/kernelsu/Kconfig
+          printf 'obj-$(CONFIG_KSU) += kernelsu.o\n' > drivers/kernelsu/Makefile
 
       - name: Prepare APatch kernel requirements
         if: inputs.root_mode == 'both' || inputs.root_mode == 'apatch'
