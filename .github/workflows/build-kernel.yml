@@ -33,9 +33,9 @@ on:
         required: false
         default: vendor/sm8250_defconfig
       clang_version:
-        description: AOSP Clang prebuilt (r450784d is a known-good 4.19 LLVM)
+        description: AOSP Clang prebuilt (r450784e is the 4.19-era LLVM on master-kernel-build-2022)
         required: false
-        default: clang-r450784d
+        default: clang-r450784e
 
 permissions:
   contents: read
@@ -93,7 +93,15 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p toolchain
-          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/${CLANG_VERSION}.tar.gz"
+          # clang-r450784* lives on master-kernel-build-2022; newer tags are on main.
+          # The bare master/main branch rejects +archive requests for this path.
+          case "${CLANG_VERSION}" in
+            clang-r450784*) CLANG_BRANCH="master-kernel-build-2022" ;;
+            clang-r416183*|clang-r383902*) CLANG_BRANCH="master-kernel-build-2021" ;;
+            clang-r487747*) CLANG_BRANCH="main-kernel-build-2023" ;;
+            *) CLANG_BRANCH="main" ;;
+          esac
+          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${CLANG_BRANCH}/${CLANG_VERSION}.tar.gz"
           echo "Fetching ${URL}"
           curl -fL --retry 5 --retry-delay 5 -o /tmp/clang.tar.gz "${URL}"
           mkdir -p toolchain/clang
