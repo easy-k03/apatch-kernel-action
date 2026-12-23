@@ -1,0 +1,459 @@
+name: Build OPPO SM8250 kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_variant:
+        description: KernelSU variant (built-in, non-GKI 4.19)
+        type: choice
+        default: kernelsu-next
+        options:
+          - none
+          - kernelsu
+          - kernelsu-next
+      ksu_ref:
+        description: KernelSU ref (tag/branch/commit). Empty = variant default
+        required: false
+        default: ""
+      root_mode:
+        description: Root integration
+        type: choice
+        default: both
+        options:
+          - both
+          - kernelsu
+          - apatch
+          - none
+      enable_lxc:
+        description: Enable Docker / LXC / cgroupv2 / KVM / btrfs / NTFS configs
+        type: boolean
+        default: true
+      defconfig:
+        description: Defconfig under arch/arm64/configs
+        required: false
+        default: vendor/sm8250_defconfig
+      clang_version:
+        description: AOSP Clang prebuilt (r450784d is a known-good 4.19 LLVM)
+        required: false
+        default: clang-r450784d
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      KERNEL_DEFCONFIG: ${{ inputs.defconfig }}
+      CLANG_VERSION: ${{ inputs.clang_version }}
+      KSU_VARIANT: ${{ inputs.ksu_variant }}
+      KSU_REF: ${{ inputs.ksu_ref }}
+      ROOT_MODE: ${{ inputs.root_mode }}
+      ENABLE_LXC: ${{ inputs.enable_lxc }}
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h
+
+      - name: Checkout kernel
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libelf-dev \
+            libncurses-dev libssl-dev python3 python3-pip zip unzip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+            device-tree-compiler rsync wget ca-certificates xz-utils
+
+      - name: Cache Clang
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/toolchain/clang
+          key: aosp-clang-${{ env.CLANG_VERSION }}
+
+      - name: Install AOSP Clang
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p toolchain
+          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/master/${CLANG_VERSION}.tar.gz"
+          echo "Fetching ${URL}"
+          curl -fL --retry 5 --retry-delay 5 -o /tmp/clang.tar.gz "${URL}"
+          mkdir -p toolchain/clang
+          tar -xzf /tmp/clang.tar.gz -C toolchain/clang
+          rm -f /tmp/clang.tar.gz
+
+      - name: Setup toolchain env
+        run: |
+          set -euo pipefail
+          CLANG_PATH="${GITHUB_WORKSPACE}/toolchain/clang/bin"
+          test -x "${CLANG_PATH}/clang"
+          echo "PATH=${CLANG_PATH}:${PATH}" >> "${GITHUB_ENV}"
+          echo "CLANG_PATH=${CLANG_PATH}" >> "${GITHUB_ENV}"
+          "${CLANG_PATH}/clang" --version | head -n 1
+
+      - name: Integrate KernelSU
+        if: inputs.root_mode == 'both' || inputs.root_mode == 'kernelsu'
+        run: |
+          set -euo pipefail
+          if [ "${KSU_VARIANT}" = "none" ]; then
+            echo "KernelSU variant is none; skipping source integration"
+            exit 0
+          fi
+          case "${KSU_VARIANT}" in
+            kernelsu)
+              URL="https://raw.githubusercontent.com/tiann/KernelSU/main/kernel/setup.sh"
+              REF="${KSU_REF:-v0.9.5}"
+              ;;
+            kernelsu-next)
+              URL="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/dev/kernel/setup.sh"
+              # next/legacy tracks 4.14-5.4 non-GKI. "dev" is GKI-oriented.
+              REF="${KSU_REF:-next}"
+              ;;
+            *)
+              echo "Unknown KSU variant: ${KSU_VARIANT}"
+              exit 1
+              ;;
+          esac
+          echo "Integrating ${KSU_VARIANT} @ ${REF}"
+          curl -LSs "${URL}" | bash -s "${REF}"
+          test -e drivers/kernelsu/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig
+          grep -q 'kernelsu' drivers/Makefile
+
+      - name: Prepare APatch kernel requirements
+        if: inputs.root_mode == 'both' || inputs.root_mode == 'apatch'
+        run: |
+          set -euo pipefail
+          # APatch/KernelPatch is applied to a built Image (or boot.img) by the
+          # manager / kptools. The kernel itself only needs exported kallsyms.
+          mkdir -p kernel/configs
+          cat > kernel/configs/apatch.config <<'EOF'
+          # APatch / KernelPatch symbol requirements
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+          CONFIG_KALLSYMS_BASE_RELATIVE=y
+          EOF
+          echo "APatch config fragment written (kallsyms). Patch the flashed Image with APatch manager or kptools."
+
+      - name: Write Docker / LXC config fragment
+        if: inputs.enable_lxc
+        run: |
+          set -euo pipefail
+          mkdir -p kernel/configs
+          # Fragment is merged with olddefconfig so unmet deps are resolved
+          # instead of being forced on and then silently dropped.
+          cat > kernel/configs/docker-lxc.config <<'EOF'
+          # cgroup v2 hierarchy + controllers lxc-checkconfig / Docker need
+          CONFIG_CGROUPS=y
+          CONFIG_CGROUP_WRITEBACK=y
+          CONFIG_MEMCG=y
+          CONFIG_MEMCG_SWAP=y
+          CONFIG_BLK_CGROUP=y
+          CONFIG_BLK_DEV_THROTTLING=y
+          CONFIG_CGROUP_SCHED=y
+          CONFIG_FAIR_GROUP_SCHED=y
+          CONFIG_CFS_BANDWIDTH=y
+          CONFIG_RT_GROUP_SCHED=y
+          CONFIG_CGROUP_PIDS=y
+          CONFIG_CGROUP_RDMA=y
+          CONFIG_CGROUP_FREEZER=y
+          CONFIG_CGROUP_HUGETLB=y
+          CONFIG_CPUSETS=y
+          CONFIG_PROC_PID_CPUSET=y
+          CONFIG_CGROUP_DEVICE=y
+          CONFIG_CGROUP_CPUACCT=y
+          CONFIG_CGROUP_PERF=y
+          CONFIG_CGROUP_BPF=y
+          CONFIG_SOCK_CGROUP_DATA=y
+          CONFIG_NET_CLS_CGROUP=y
+          CONFIG_CGROUP_NET_PRIO=y
+          CONFIG_CGROUP_NET_CLASSID=y
+
+          # namespaces (Flatpak/bubblewrap needs user+pid+net+ipc+uts+cgroup)
+          CONFIG_NAMESPACES=y
+          CONFIG_UTS_NS=y
+          CONFIG_IPC_NS=y
+          CONFIG_USER_NS=y
+          CONFIG_PID_NS=y
+          CONFIG_NET_NS=y
+          CONFIG_CGROUP_NS=y
+
+          # posix mqueue (Docker)
+          CONFIG_POSIX_MQUEUE=y
+          CONFIG_BINFMT_MISC=y
+
+          # keys limit headroom (lxc reports root_maxkeys)
+          CONFIG_KEYS=y
+
+          # devtmpfs / devpts (bubblewrap mounts a private /dev/pts)
+          CONFIG_DEVTMPFS=y
+          CONFIG_DEVTMPFS_MOUNT=y
+          CONFIG_UNIX98_PTYS=y
+          CONFIG_DEVPTS_MULTIPLE_INSTANCES=y
+
+          # filesystems Docker/LXC expect
+          CONFIG_EXT4_FS=y
+          CONFIG_EXT4_FS_POSIX_ACL=y
+          CONFIG_EXT4_FS_SECURITY=y
+          CONFIG_BTRFS_FS=y
+          CONFIG_BTRFS_FS_POSIX_ACL=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_TMPFS_XATTR=y
+
+          # NTFS (in-tree 4.19 driver + FUSE fallback)
+          CONFIG_NTFS_FS=y
+          CONFIG_NTFS_RW=y
+          CONFIG_FUSE_FS=y
+
+          # KVM (arm64)
+          CONFIG_VIRTUALIZATION=y
+          CONFIG_KVM=y
+          CONFIG_KVM_ARM_HOST=y
+
+          # bridge / veth / macvlan / ipvlan / vxlan
+          CONFIG_VETH=y
+          CONFIG_BRIDGE=y
+          CONFIG_BRIDGE_NETFILTER=y
+          CONFIG_BRIDGE_VLAN_FILTERING=y
+          CONFIG_VLAN_8021Q=y
+          CONFIG_MACVLAN=y
+          CONFIG_IPVLAN=y
+          CONFIG_VXLAN=y
+          CONFIG_DUMMY=y
+          CONFIG_TUN=y
+
+          # netfilter / nat / masquerade (v4 + v6)
+          CONFIG_NETFILTER=y
+          CONFIG_NETFILTER_ADVANCED=y
+          CONFIG_NF_CONNTRACK=y
+          CONFIG_NF_CONNTRACK_FTP=y
+          CONFIG_NF_CONNTRACK_TFTP=y
+          CONFIG_NF_NAT=y
+          CONFIG_NF_NAT_NEEDED=y
+          CONFIG_NF_NAT_FTP=y
+          CONFIG_NF_NAT_TFTP=y
+          CONFIG_NETFILTER_XTABLES=y
+          CONFIG_NETFILTER_XT_MARK=y
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
+          CONFIG_NETFILTER_XT_MATCH_IPVS=y
+          CONFIG_NETFILTER_XT_MATCH_BPF=y
+          CONFIG_IP_NF_IPTABLES=y
+          CONFIG_IP_NF_FILTER=y
+          CONFIG_IP_NF_MANGLE=y
+          CONFIG_IP_NF_NAT=y
+          CONFIG_IP_NF_TARGET_MASQUERADE=y
+          CONFIG_IP_NF_TARGET_REDIRECT=y
+          CONFIG_IP_NF_RAW=y
+          CONFIG_NF_NAT_IPV4=y
+          CONFIG_IP6_NF_IPTABLES=y
+          CONFIG_IP6_NF_FILTER=y
+          CONFIG_IP6_NF_MANGLE=y
+          CONFIG_IP6_NF_NAT=y
+          CONFIG_IP6_NF_TARGET_MASQUERADE=y
+          CONFIG_IP6_NF_RAW=y
+          CONFIG_NF_NAT_IPV6=y
+
+          # IPVS
+          CONFIG_IP_VS=y
+          CONFIG_IP_VS_NFCT=y
+          CONFIG_IP_VS_PROTO_TCP=y
+          CONFIG_IP_VS_PROTO_UDP=y
+          CONFIG_IP_VS_RR=y
+
+          # nftables
+          CONFIG_NF_TABLES=y
+          CONFIG_NF_TABLES_INET=y
+          CONFIG_NF_TABLES_NETDEV=y
+          CONFIG_NFT_CT=y
+          CONFIG_NFT_FIB=y
+          CONFIG_NFT_FIB_IPV4=y
+          CONFIG_NFT_FIB_IPV6=y
+          CONFIG_NFT_FWD_NETDEV=y
+          CONFIG_NFT_MASQ=y
+          CONFIG_NFT_NAT=y
+          CONFIG_NFT_NUMGEN=y
+          CONFIG_NFT_REDIR=y
+          CONFIG_NFT_REJECT=y
+
+          # seccomp / crypto already mostly on; keep explicit
+          CONFIG_SECCOMP=y
+          CONFIG_SECCOMP_FILTER=y
+          CONFIG_CRYPTO=y
+          CONFIG_CRYPTO_AEAD=y
+          CONFIG_CRYPTO_GCM=y
+          CONFIG_CRYPTO_SEQIV=y
+          CONFIG_CRYPTO_GHASH=y
+          CONFIG_XFRM=y
+          CONFIG_XFRM_USER=y
+          CONFIG_XFRM_ALGO=y
+          CONFIG_INET_ESP=y
+          CONFIG_INET_XFRM_MODE_TRANSPORT=y
+
+          # KernelSU (kprobe path). Manual hooks are not applied here.
+          CONFIG_KPROBES=y
+          CONFIG_HAVE_KPROBES=y
+          CONFIG_KPROBE_EVENTS=y
+          CONFIG_KSU=y
+
+          # APatch
+          CONFIG_KALLSYMS=y
+          CONFIG_KALLSYMS_ALL=y
+
+          # virtual terminal / framebuffer console
+          CONFIG_VT=y
+          CONFIG_VT_CONSOLE=y
+          CONFIG_FRAMEBUFFER_CONSOLE=y
+          EOF
+
+          # Drop the stock "explicitly disabled" lines so merge_config does not
+          # warn-and-override them back off before olddefconfig.
+          DEF="arch/arm64/configs/${KERNEL_DEFCONFIG}"
+          cp -a "${DEF}" "${DEF}.orig"
+          sed -i \
+            -e '/^# CONFIG_PID_NS is not set$/d' \
+            -e '/^CONFIG_KPROBES=n$/d' \
+            -e '/^CONFIG_HAVE_KPROBES=n$/d' \
+            -e '/^CONFIG_KPROBE_EVENTS=n$/d' \
+            -e '/^CONFIG_KPROBE_EVENT=n$/d' \
+            "${DEF}"
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          MAKE=(
+            make
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+          "${MAKE[@]}" "${KERNEL_DEFCONFIG}"
+
+          FRAGS=()
+          if [ "${ENABLE_LXC}" = "true" ]; then
+            FRAGS+=("kernel/configs/docker-lxc.config")
+          fi
+          if [ "${ROOT_MODE}" = "both" ] || [ "${ROOT_MODE}" = "apatch" ]; then
+            FRAGS+=("kernel/configs/apatch.config")
+          fi
+          if [ "${#FRAGS[@]}" -gt 0 ]; then
+            "${MAKE[@]}" olddefconfig
+            # merge_config.sh expects .config in the output dir when O= is used
+            scripts/kconfig/merge_config.sh -m -O out out/.config "${FRAGS[@]}"
+            "${MAKE[@]}" olddefconfig
+          fi
+
+          echo "===== requested symbols ====="
+          ./scripts/config --file out/.config --state \
+            CGROUP_PIDS CGROUP_DEVICE PID_NS IPC_NS USER_NS \
+            BRIDGE_NETFILTER IP6_NF_NAT IP6_NF_TARGET_MASQUERADE \
+            NETFILTER_XT_MATCH_ADDRTYPE NF_TABLES BTRFS_FS \
+            DEVTMPFS KVM IPVLAN MACVLAN VXLAN BLK_DEV_THROTTLING \
+            CFS_BANDWIDTH POSIX_MQUEUE KALLSYMS_ALL KSU KPROBES \
+            NTFS_FS OVERLAY_FS || true
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          export KBUILD_BUILD_USER=github
+          export KBUILD_BUILD_HOST=actions
+          export LOCALVERSION=-easyk03
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            -j"$(nproc)" Image dtbs dtbo.img
+
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz || true
+          test -f out/arch/arm64/boot/Image
+
+      - name: Package AnyKernel3
+        run: |
+          set -euo pipefail
+          AK_SRC="anykernel"
+          if [ ! -f "${AK_SRC}/anykernel.sh" ] || [ ! -d "${AK_SRC}/tools" ]; then
+            echo "Tree AnyKernel3 is incomplete; fetching osm0sis/AnyKernel3"
+            rm -rf /tmp/AnyKernel3
+            git clone --depth 1 https://github.com/osm0sis/AnyKernel3 /tmp/AnyKernel3
+            AK_SRC=/tmp/AnyKernel3
+            if [ -f anykernel/anykernel.sh ]; then
+              cp anykernel/anykernel.sh "${AK_SRC}/anykernel.sh"
+            fi
+          fi
+
+          rm -rf out/ak3
+          mkdir -p out/ak3
+          cp -a "${AK_SRC}/." out/ak3/
+          # zip.sh in this tree flashes a raw Image (not Image.gz-dtb)
+          cp -f out/arch/arm64/boot/Image out/ak3/Image
+          if [ -f out/arch/arm64/boot/dtbo.img ]; then
+            cp -f out/arch/arm64/boot/dtbo.img out/ak3/dtbo.img
+          fi
+          # concatenated vendor DTB, used when the boot header splits kernel/dtb
+          if compgen -G "out/arch/arm64/boot/dts/vendor/qcom/kona*.dtb" > /dev/null; then
+            cat out/arch/arm64/boot/dts/vendor/qcom/kona*.dtb > out/ak3/dtb
+          fi
+          # also keep a gzipped kernel for bootloaders that want Image.gz
+          if [ -f out/arch/arm64/boot/Image.gz ]; then
+            cp -f out/arch/arm64/boot/Image.gz out/ak3/Image.gz
+          else
+            gzip -c out/arch/arm64/boot/Image > out/ak3/Image.gz
+          fi
+
+          DATE="$(date -u +%Y%m%d-%H%M)"
+          ZIP="Bigshot-sm8250-${ROOT_MODE}-${DATE}.zip"
+          (
+            cd out/ak3
+            zip -r9 "../${ZIP}" . \
+              -x '*.git*' -x '*.placeholder' -x 'README*' -x 'LICENSE'
+          )
+          ls -lh "out/${ZIP}"
+          echo "ZIP_NAME=${ZIP}" >> "${GITHUB_ENV}"
+
+      - name: Upload AnyKernel3
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-${{ env.ZIP_NAME }}
+          path: out/${{ env.ZIP_NAME }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Image and config
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image-${{ github.run_id }}
+          path: |
+            out/arch/arm64/boot/Image
+            out/.config
+          if-no-files-found: error
+          retention-days: 7
