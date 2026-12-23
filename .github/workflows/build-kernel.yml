@@ -170,6 +170,8 @@ jobs:
           test -e drivers/kernelsu/Makefile
           grep -q 'drivers/kernelsu/Kconfig' drivers/Kconfig
           grep -q 'kernelsu' drivers/Makefile
+          grep -qxF 'CONFIG_KSU=y' kernel/configs/docker-lxc.config \
+            || echo 'CONFIG_KSU=y' >> kernel/configs/docker-lxc.config
 
       - name: Stub KernelSU when not integrated
         if: inputs.root_mode == 'apatch' || inputs.root_mode == 'none' || inputs.ksu_variant == 'none'
@@ -184,7 +186,10 @@ jobs:
           rm -rf drivers/kernelsu
           mkdir -p drivers/kernelsu
           printf 'config KSU\n\ttristate "KernelSU"\n' > drivers/kernelsu/Kconfig
-          printf 'obj-$(CONFIG_KSU) += kernelsu.o\n' > drivers/kernelsu/Makefile
+          # Compile nothing. Referencing kernelsu.o without a source file makes
+          # the build fail with "No rule to make target kernelsu.o".
+          printf 'obj-y +=\n' > drivers/kernelsu/Makefile
+          sed -i '/^CONFIG_KSU=/d' kernel/configs/docker-lxc.config
 
       - name: Prepare APatch kernel requirements
         if: inputs.root_mode == 'both' || inputs.root_mode == 'apatch'
