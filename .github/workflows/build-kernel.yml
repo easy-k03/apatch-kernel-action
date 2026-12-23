@@ -269,12 +269,20 @@ jobs:
           export KBUILD_BUILD_USER=github
           export KBUILD_BUILD_HOST=actions
           export LOCALVERSION=-easyk03
+          set +e
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
             OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
             CROSS_COMPILE=aarch64-linux-gnu- \
             CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            -j"$(nproc)" Image dtbs dtbo.img
+            -j"$(nproc)" Image dtbs dtbo.img 2>&1 | tee /tmp/build.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            echo "===== first compiler errors ====="
+            grep -n -m 40 -E 'error:|Error |fatal error' /tmp/build.log || tail -n 80 /tmp/build.log
+            exit "${status}"
+          fi
 
           ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz || true
           test -f out/arch/arm64/boot/Image
