@@ -192,7 +192,6 @@ jobs:
           # Compile nothing. Referencing kernelsu.o without a source file makes
           # the build fail with "No rule to make target kernelsu.o".
           printf 'obj-y +=\n' > drivers/kernelsu/Makefile
-          sed -i '/^CONFIG_KSU=/d' kernel/configs/docker-lxc.config
 
       - name: Prepare APatch kernel requirements
         if: inputs.root_mode == 'both' || inputs.root_mode == 'apatch'
