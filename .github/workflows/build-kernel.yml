@@ -252,6 +252,14 @@ jobs:
           )
           "${MAKE[@]}" "${KERNEL_DEFCONFIG}"
 
+          # This tree's defconfig forces CONFIG_KSU=y and the hooks in fs/ are
+          # not stubbed, so a stock build must turn it off or vmlinux fails to
+          # link on ksu_handle_*.
+          if [ "${STOCK}" = "true" ]; then
+            ./scripts/config --file out/.config --disable KSU
+            "${MAKE[@]}" olddefconfig
+          fi
+
           FRAGS=()
           if [ "${STOCK}" != "true" ] && [ "${ENABLE_LXC}" = "true" ]; then
             FRAGS+=("kernel/configs/docker-lxc.config")
