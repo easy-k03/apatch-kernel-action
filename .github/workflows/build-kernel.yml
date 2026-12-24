@@ -332,7 +332,7 @@ jobs:
           (
             cd out/ak3
             zip -r9 "../${ZIP}" . \
-              -x '*.git*' -x '*.placeholder' -x 'README*' -x 'LICENSE'
+              -x '*.git*' -x '*.placeholder' -x 'README*' -x 'LICENSE' -x '*.ko'
           )
           ls -lh "out/${ZIP}"
           echo "ZIP_NAME=${ZIP}" >> "${GITHUB_ENV}"
