@@ -274,6 +274,11 @@ jobs:
             "${MAKE[@]}" olddefconfig
           fi
 
+          # Drop the defconfig's own suffix so the built version reads
+          # 4.19.321-easyk03 instead of 4.19.321-Bigshot-easyk03.
+          ./scripts/config --file out/.config --set-str LOCALVERSION ""
+          "${MAKE[@]}" olddefconfig
+
           echo "===== requested symbols ====="
           ./scripts/config --file out/.config --state \
             CGROUP_PIDS CGROUP_DEVICE PID_NS IPC_NS USER_NS \
