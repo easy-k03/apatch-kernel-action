@@ -28,6 +28,10 @@ on:
         description: Enable Docker / LXC / cgroupv2 / KVM / btrfs / NTFS configs
         type: boolean
         default: true
+      stock:
+        description: Stock baseline. No KernelSU, no APatch, no LXC fragment, and no built dtb/dtbo in the zip (bootloader keeps the firmware ones)
+        type: boolean
+        default: false
       kernel_url:
         description: Kernel source repository
         required: false
@@ -71,6 +75,7 @@ jobs:
       KSU_REF: ${{ inputs.ksu_ref }}
       ROOT_MODE: ${{ inputs.root_mode }}
       ENABLE_LXC: ${{ inputs.enable_lxc }}
+      STOCK: ${{ inputs.stock }}
     steps:
       - name: Free disk space
         working-directory: ${{ github.workspace }}
@@ -140,7 +145,7 @@ jobs:
 
       - name: Integrate KernelSU
         id: ksu
-        if: (inputs.root_mode == 'both' || inputs.root_mode == 'kernelsu') && inputs.ksu_variant != 'none'
+        if: inputs.stock != true && (inputs.root_mode == 'both' || inputs.root_mode == 'kernelsu') && inputs.ksu_variant != 'none'
         run: |
           set -euo pipefail
           if [ "${KSU_VARIANT}" = "none" ]; then
@@ -194,7 +199,7 @@ jobs:
           printf 'obj-y +=\n' > drivers/kernelsu/Makefile
 
       - name: Prepare APatch kernel requirements
-        if: inputs.root_mode == 'both' || inputs.root_mode == 'apatch'
+        if: inputs.stock != true && (inputs.root_mode == 'both' || inputs.root_mode == 'apatch')
         run: |
           set -euo pipefail
           # APatch/KernelPatch is applied to a built Image (or boot.img) by the
@@ -209,7 +214,7 @@ jobs:
           echo "APatch config fragment written (kallsyms). Patch the flashed Image with APatch manager or kptools."
 
       - name: Install Docker / LXC config fragment
-        if: inputs.enable_lxc
+        if: inputs.stock != true && inputs.enable_lxc
         run: |
           set -euo pipefail
           mkdir -p kernel/configs
@@ -248,10 +253,10 @@ jobs:
           "${MAKE[@]}" "${KERNEL_DEFCONFIG}"
 
           FRAGS=()
-          if [ "${ENABLE_LXC}" = "true" ]; then
+          if [ "${STOCK}" != "true" ] && [ "${ENABLE_LXC}" = "true" ]; then
             FRAGS+=("kernel/configs/docker-lxc.config")
           fi
-          if [ "${ROOT_MODE}" = "both" ] || [ "${ROOT_MODE}" = "apatch" ]; then
+          if [ "${STOCK}" != "true" ] && { [ "${ROOT_MODE}" = "both" ] || [ "${ROOT_MODE}" = "apatch" ]; }; then
             FRAGS+=("kernel/configs/apatch.config")
           fi
           if [ "${#FRAGS[@]}" -gt 0 ]; then
@@ -275,7 +280,11 @@ jobs:
           set -euo pipefail
           export KBUILD_BUILD_USER=github
           export KBUILD_BUILD_HOST=actions
-          export LOCALVERSION=-easyk03
+          if [ "${STOCK}" = "true" ]; then
+            export LOCALVERSION=-stock
+          else
+            export LOCALVERSION=-easyk03
+          fi
           set +e
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
@@ -313,12 +322,16 @@ jobs:
           cp -a "${AK_SRC}/." out/ak3/
           # zip.sh in this tree flashes a raw Image (not Image.gz-dtb)
           cp -f out/arch/arm64/boot/Image out/ak3/Image
-          if [ -f out/arch/arm64/boot/dtbo.img ]; then
-            cp -f out/arch/arm64/boot/dtbo.img out/ak3/dtbo.img
-          fi
-          # concatenated vendor DTB, used when the boot header splits kernel/dtb
-          if compgen -G "out/arch/arm64/boot/dts/vendor/qcom/kona*.dtb" > /dev/null; then
-            cat out/arch/arm64/boot/dts/vendor/qcom/kona*.dtb > out/ak3/dtb
+          # Stock baseline must not replace the firmware dtb/dtbo. The bootloader
+          # keeps the ones already on the device.
+          if [ "${STOCK}" != "true" ]; then
+            if [ -f out/arch/arm64/boot/dtbo.img ]; then
+              cp -f out/arch/arm64/boot/dtbo.img out/ak3/dtbo.img
+            fi
+            # concatenated vendor DTB, used when the boot header splits kernel/dtb
+            if compgen -G "out/arch/arm64/boot/dts/vendor/qcom/kona*.dtb" > /dev/null; then
+              cat out/arch/arm64/boot/dts/vendor/qcom/kona*.dtb > out/ak3/dtb
+            fi
           fi
           # also keep a gzipped kernel for bootloaders that want Image.gz
           if [ -f out/arch/arm64/boot/Image.gz ]; then
@@ -328,7 +341,12 @@ jobs:
           fi
 
           DATE="$(date -u +%Y%m%d-%H%M)"
-          ZIP="Bigshot-sm8250-${ROOT_MODE}-${DATE}.zip"
+          if [ "${STOCK}" = "true" ]; then
+            TAG="stock"
+          else
+            TAG="${ROOT_MODE}"
+          fi
+          ZIP="Bigshot-sm8250-${TAG}-${DATE}.zip"
           (
             cd out/ak3
             zip -r9 "../${ZIP}" . \
