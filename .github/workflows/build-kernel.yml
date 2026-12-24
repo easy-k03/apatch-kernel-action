@@ -139,7 +139,8 @@ jobs:
           "${CLANG_PATH}/clang" --version | head -n 1
 
       - name: Integrate KernelSU
-        if: inputs.root_mode == 'both' || inputs.root_mode == 'kernelsu'
+        id: ksu
+        if: (inputs.root_mode == 'both' || inputs.root_mode == 'kernelsu') && inputs.ksu_variant != 'none'
         run: |
           set -euo pipefail
           if [ "${KSU_VARIANT}" = "none" ]; then
@@ -174,7 +175,9 @@ jobs:
             || echo 'CONFIG_KSU=y' >> kernel/configs/docker-lxc.config
 
       - name: Stub KernelSU when not integrated
-        if: inputs.root_mode == 'apatch' || inputs.root_mode == 'none' || inputs.ksu_variant == 'none'
+        # Always: the tree sources drivers/kernelsu/Kconfig unconditionally, and
+        # drivers/kernelsu is a dangling symlink until setup.sh replaces it.
+        if: always() && steps.ksu.outcome != 'success'
         run: |
           set -euo pipefail
           # drivers/Kconfig sources drivers/kernelsu/Kconfig unconditionally.
