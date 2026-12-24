@@ -31,11 +31,11 @@ on:
       kernel_url:
         description: Kernel source repository
         required: false
-        default: https://github.com/oppo-source/android_kernel_oppo_sm8250
+        default: https://github.com/youngguo18/android_kernel_OPPO_sm8250
       kernel_ref:
         description: Kernel branch, tag, or commit
         required: false
-        default: oppo/sm8250_s_12.1
+        default: "14.1"
       defconfig:
         description: Defconfig under arch/arm64/configs
         required: false
