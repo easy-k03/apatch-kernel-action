@@ -1,0 +1,113 @@
+From: easyk03 <easyk03@local>
+Subject: [PATCH] input: oplus_touchscreen: add force_resume proc node
+
+The panel blank notifier drives tp_suspend whenever the display reports
+blank, which leaves the touch IC asleep under a native Wayland session
+where nothing ever sends the matching unblank. Add
+/proc/touchpanel/force_resume so userspace can wake the controller once
+and have later blank events ignored until it writes 0.
+
+diff --git a/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c b/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c
+index 0e869fe..2b1ab9d 100644
+--- a/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c
++++ b/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c
+@@ -77,6 +77,9 @@
+ unsigned int tp_debug = 0;
+ unsigned int tp_register_times = 0;
+ struct touchpanel_data *g_tp = NULL;
++
++/* When set, ignore display-blank suspends and keep the touch IC awake. */
++static bool wayland_force_active;
+ static DECLARE_WAIT_QUEUE_HEAD(waiter);
+ 
+ #ifdef CONFIG_TOUCHIRQ_UPDATE_QOS
+@@ -111,6 +114,7 @@ static int fb_notifier_callback(struct notifier_block *self, unsigned long event
+ #endif
+ static void set_smooth_level(struct touchpanel_data *ts, int value);
+ static void set_sensitive_level(struct touchpanel_data *ts, int value);
++static void tp_resume(struct device *dev);
+ static void tp_touch_release(struct touchpanel_data *ts);
+ static void tp_btnkey_release(struct touchpanel_data *ts);
+ static void tp_fw_update_work(struct work_struct *work);
+@@ -4616,6 +4620,53 @@ static const struct file_operations proc_touch_apk_fops = {
+ 
+ #endif //end of CONFIG_OPLUS_TP_APK
+ 
++static ssize_t proc_force_resume_write(struct file *file, const char __user *buffer, size_t count, loff_t *ppos)
++{
++	char buf[8] = {0};
++	int value = 0;
++	struct touchpanel_data *ts = PDE_DATA(file_inode(file));
++
++	if (count > sizeof(buf) - 1)
++		return -EINVAL;
++	if (!ts)
++		return -EINVAL;
++
++	if (copy_from_user(buf, buffer, count)) {
++		TPD_INFO("%s: read proc input error.\n", __func__);
++		return -EFAULT;
++	}
++	if (sscanf(buf, "%d", &value) != 1)
++		return -EINVAL;
++
++	if (value) {
++		wayland_force_active = true;
++		ts->spuri_fp_touch.lcd_resume_ok = true;
++		TPD_INFO("force_resume: waking up touchpanel for Wayland\n");
++		tp_resume(ts->dev);
++	} else {
++		wayland_force_active = false;
++		TPD_INFO("force_resume: restored normal suspend behavior\n");
++	}
++
++	return count;
++}
++
++static ssize_t proc_force_resume_read(struct file *file, char __user *user_buf, size_t count, loff_t *ppos)
++{
++	char page[8] = {0};
++	int len;
++
++	len = snprintf(page, sizeof(page), "%d\n", wayland_force_active ? 1 : 0);
++	return simple_read_from_buffer(user_buf, count, ppos, page, len);
++}
++
++static const struct file_operations proc_force_resume_fops = {
++	.write = proc_force_resume_write,
++	.read  = proc_force_resume_read,
++	.open  = simple_open,
++	.owner = THIS_MODULE,
++};
++
+ /**
+  * init_touchpanel_proc - Using for create proc interface
+  * @ts: touchpanel_data struct using for common driver
+@@ -4646,6 +4697,12 @@ static int init_touchpanel_proc(struct touchpanel_data *ts)
+ 		TPD_INFO("%s: Couldn't create TP proc entry\n", __func__);
+ 	}
+ 
++	prEntry_tmp = proc_create_data("force_resume", 0666, prEntry_tp, &proc_force_resume_fops, ts);
++	if (prEntry_tmp == NULL) {
++		ret = -ENOMEM;
++		TPD_INFO("%s: Couldn't create force_resume proc entry\n", __func__);
++	}
++
+ 	//proc files-step2-1:/proc/touchpanel/tp_debug_log_level (log control interface)
+ 	prEntry_tmp = proc_create_data("debug_level", 0644, prEntry_tp, &proc_debug_control_ops, ts);
+ 	if (prEntry_tmp == NULL) {
+@@ -8080,6 +8137,14 @@ static int fb_notifier_callback(struct notifier_block *self, unsigned long event
+ 	if (evdata && evdata->data && ts && ts->chip_data) {
+ 		blank = evdata->data;
+ 		TPD_INFO("%s: event = %ld, blank = %d\n", __func__, event, *blank);
++#ifdef CONFIG_DRM_MSM
++		if (wayland_force_active && *blank != MSM_DRM_BLANK_UNBLANK) {
++#else
++		if (wayland_force_active && *blank != FB_BLANK_UNBLANK) {
++#endif
++			TPD_INFO("wayland_force_active is set, ignoring suspend request (blank=%d)\n", *blank);
++			return 0;
++		}
+ #ifdef CONFIG_DRM_MSM
+ 		if (*blank == MSM_DRM_BLANK_POWERDOWN) { //suspend
+ 			if (event == MSM_DRM_EARLY_EVENT_BLANK) {    //early event

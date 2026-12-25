@@ -97,6 +97,20 @@ jobs:
           git clone --depth 1 --branch "${KERNEL_REF}" "${KERNEL_URL}" kernel-src
           test -f "kernel-src/arch/arm64/configs/${KERNEL_DEFCONFIG}"
 
+      - name: Apply local kernel patches
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          patches=("${GITHUB_WORKSPACE}/action/patches/"*.patch)
+          if [ ${#patches[@]} -eq 0 ]; then
+            echo "No local patches"
+            exit 0
+          fi
+          git -C kernel-src apply --check -p1 "${patches[@]}"
+          git -C kernel-src apply -p1 "${patches[@]}"
+          echo "Applied ${#patches[@]} patch(es)"
+
       - name: Install host packages
         run: |
           sudo apt-get update
