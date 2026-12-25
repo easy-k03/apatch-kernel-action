@@ -1,0 +1,22 @@
+From: easyk03 <easyk03@local>
+Subject: [PATCH] input: oplus_touchscreen: register width and pressure axes
+
+ABS_MT_WIDTH_MAJOR and ABS_MT_PRESSURE are reported by tp_touch_down but were never passed to input_set_abs_params, so libinput rejects the device with an axis whose maximum is 0. Register both with a 0-255 range.
+
+diff --git a/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c b/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c
+index 0e869fe..37e4555 100644
+--- a/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c
++++ b/drivers/input/touchscreen/oplus_touchscreen/touchpanel_common_driver.c
+@@ -6255,6 +6255,12 @@ static int init_input_device(struct touchpanel_data *ts)
+ 	}
+ #endif
+ 	input_set_abs_params(ts->input_dev, ABS_MT_TOUCH_MAJOR, 0, 255, 0, 0);
++	/* WIDTH_MAJOR and PRESSURE are reported by tp_touch_down but were never
++	 * registered, so libinput rejects the device ("axis 0x.. maximum is 0").
++	 * The firmware values fit in a byte, so 255 is the right ceiling.
++	 */
++	input_set_abs_params(ts->input_dev, ABS_MT_WIDTH_MAJOR, 0, 255, 0, 0);
++	input_set_abs_params(ts->input_dev, ABS_MT_PRESSURE, 0, 255, 0, 0);
+ 	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_X, 0, ts->resolution_info.max_x - 1, 0, 0);
+ 	input_set_abs_params(ts->input_dev, ABS_MT_POSITION_Y, 0, ts->resolution_info.max_y - 1, 0, 0);
+ 	input_set_drvdata(ts->input_dev, ts);
