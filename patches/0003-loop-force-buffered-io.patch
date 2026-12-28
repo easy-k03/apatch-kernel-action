@@ -1,0 +1,43 @@
+From: easyk03 <easyk03@local>
+Subject: [PATCH] block: loop: force buffered I/O for inline-encrypted backing files
+
+On this 4.19 tree f2fs only attaches bi_crypt_ctx on the buffered path.
+When loop takes the O_DIRECT path, f2fs_direct_IO() submits a bio with no
+crypt context, the UFS controller rejects it and loop reports EIO on the
+first read (the ext4 superblock). Force READ and WRITE through
+lo_read_simple()/lo_write_simple(), which go through vfs_iter_read/write so
+f2fs handles the encryption itself.
+
+diff --git a/drivers/block/loop.c b/drivers/block/loop.c
+index 473eb70..dd8abe6 100644
+--- a/drivers/block/loop.c
++++ b/drivers/block/loop.c
+@@ -626,17 +626,20 @@ static int do_req_filebacked(struct loop_device *lo, struct request *rq)
+ 	case REQ_OP_WRITE:
+ 		if (lo->transfer)
+ 			return lo_write_transfer(lo, rq, pos);
+-		else if (cmd->use_aio)
+-			return lo_rw_aio(lo, cmd, pos, WRITE);
+-		else
+-			return lo_write_simple(lo, rq, pos);
++		/*
++		 * Never take the O_DIRECT path. The backing file lives on f2fs
++		 * mounted with inlinecrypt, and this 4.19 tree only attaches
++		 * bi_crypt_ctx on the buffered path. f2fs_direct_IO() submits a
++		 * bio with no crypt context, the UFS controller rejects it, and
++		 * loop reports that as EIO. lo_write_simple() goes through
++		 * vfs_iter_write(), so f2fs encrypts the bio itself.
++		 */
++		return lo_write_simple(lo, rq, pos);
+ 	case REQ_OP_READ:
+ 		if (lo->transfer)
+ 			return lo_read_transfer(lo, rq, pos);
+-		else if (cmd->use_aio)
+-			return lo_rw_aio(lo, cmd, pos, READ);
+-		else
+-			return lo_read_simple(lo, rq, pos);
++		/* See REQ_OP_WRITE above. lo_read_simple() uses vfs_iter_read(). */
++		return lo_read_simple(lo, rq, pos);
+ 	default:
+ 		WARN_ON_ONCE(1);
+ 		return -EIO;
