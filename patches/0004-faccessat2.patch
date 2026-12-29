@@ -1,0 +1,209 @@
+From: easyk03 <easyk03@local>
+Subject: [PATCH] vfs: add the faccessat2 syscall
+
+glibc 2.36+ and anything built on a new glibc (NetworkManager, sway,
+pipewire) call faccessat2, syscall 439 on arm64, added in Linux 5.8.
+This 4.19 tree has no handler for it, so those calls fail with ENOSYS.
+
+Add the syscall with the three flags it grew: AT_SYMLINK_NOFOLLOW,
+AT_EACCESS and AT_EMPTY_PATH. AT_EACCESS shares its value with
+AT_REMOVEDIR; the two apply to different syscalls, matching upstream.
+
+The numbers 435-438 (clone3, close_range, openat2, pidfd_getfd) stay
+unassigned and fall through to sys_ni_syscall, which returns ENOSYS.
+
+diff --git a/fs/open.c b/fs/open.c
+index b2f66d631..dc70129aa 100644
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -357,7 +357,7 @@ extern int ksu_handle_faccessat(int *dfd, const char __user **filename_user, int
+  * We do this by temporarily clearing all FS-related capabilities and
+  * switching the fsuid/fsgid around to the real ones.
+  */
+-long do_faccessat(int dfd, const char __user *filename, int mode)
++long do_faccessat(int dfd, const char __user *filename, int mode, int flags)
+ {
+ 	const struct cred *old_cred;
+ 	struct cred *override_cred;
+@@ -366,6 +366,13 @@ long do_faccessat(int dfd, const char __user *filename, int mode)
+ 	struct vfsmount *mnt;
+ 	int res;
+ 	unsigned int lookup_flags = LOOKUP_FOLLOW;
++
++	if (flags & ~(AT_EACCESS | AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH))
++		return -EINVAL;
++	if (flags & AT_SYMLINK_NOFOLLOW)
++		lookup_flags &= ~LOOKUP_FOLLOW;
++	if (flags & AT_EMPTY_PATH)
++		lookup_flags |= LOOKUP_EMPTY;
+ 	#ifdef CONFIG_KSU
+ 	ksu_handle_faccessat(&dfd, &filename, &mode, NULL);
+ 	#endif
+@@ -379,43 +386,47 @@ long do_faccessat(int dfd, const char __user *filename, int mode)
+ 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
+ 		return -EINVAL;
+ 
+-	override_cred = prepare_creds();
+-	if (!override_cred)
+-		return -ENOMEM;
+-
+-	override_cred->fsuid = override_cred->uid;
+-	override_cred->fsgid = override_cred->gid;
+-
+-	if (!issecure(SECURE_NO_SETUID_FIXUP)) {
+-		/* Clear the capabilities if we switch to a non-root user */
+-		kuid_t root_uid = make_kuid(override_cred->user_ns, 0);
+-		if (!uid_eq(override_cred->uid, root_uid))
+-			cap_clear(override_cred->cap_effective);
+-		else
+-			override_cred->cap_effective =
+-				override_cred->cap_permitted;
+-	}
+-
+-	/*
+-	 * The new set of credentials can *only* be used in
+-	 * task-synchronous circumstances, and does not need
+-	 * RCU freeing, unless somebody then takes a separate
+-	 * reference to it.
+-	 *
+-	 * NOTE! This is _only_ true because this credential
+-	 * is used purely for override_creds() that installs
+-	 * it as the subjective cred. Other threads will be
+-	 * accessing ->real_cred, not the subjective cred.
+-	 *
+-	 * If somebody _does_ make a copy of this (using the
+-	 * 'get_current_cred()' function), that will clear the
+-	 * non_rcu field, because now that other user may be
+-	 * expecting RCU freeing. But normal thread-synchronous
+-	 * cred accesses will keep things non-RCY.
+-	 */
+-	override_cred->non_rcu = 1;
++	/* AT_EACCESS checks the effective ids, so keep the current creds. */
++	old_cred = NULL;
++	override_cred = NULL;
++	if (!(flags & AT_EACCESS)) {
++		override_cred = prepare_creds();
++		if (!override_cred)
++			return -ENOMEM;
++
++		override_cred->fsuid = override_cred->uid;
++		override_cred->fsgid = override_cred->gid;
++
++		if (!issecure(SECURE_NO_SETUID_FIXUP)) {
++			/* Clear the capabilities if we switch to a non-root user */
++			kuid_t root_uid = make_kuid(override_cred->user_ns, 0);
++			if (!uid_eq(override_cred->uid, root_uid))
++				cap_clear(override_cred->cap_effective);
++			else
++				override_cred->cap_effective =
++					override_cred->cap_permitted;
++		}
+ 
+-	old_cred = override_creds(override_cred);
++		/*
++		 * The new set of credentials can *only* be used in
++		 * task-synchronous circumstances, and does not need
++		 * RCU freeing, unless somebody then takes a separate
++		 * reference to it.
++		 *
++		 * NOTE! This is _only_ true because this credential
++		 * is used purely for override_creds() that installs
++		 * it as the subjective cred. Other threads will be
++		 * accessing ->real_cred, not the subjective cred.
++		 *
++		 * If somebody _does_ make a copy of this (using the
++		 * 'get_current_cred()' function), that will clear the
++		 * non_rcu field, because now that other user may be
++		 * expecting RCU freeing. But normal thread-synchronous
++		 * cred accesses will keep things non-RCY.
++		 */
++		override_cred->non_rcu = 1;
++		old_cred = override_creds(override_cred);
++	}
+ retry:
+ 	res = user_path_at(dfd, filename, lookup_flags, &path);
+ 	if (res)
+@@ -458,19 +469,27 @@ out_path_release:
+ 		goto retry;
+ 	}
+ out:
+-	revert_creds(old_cred);
+-	put_cred(override_cred);
++	if (old_cred) {
++		revert_creds(old_cred);
++		put_cred(override_cred);
++	}
+ 	return res;
+ }
+ 
+ SYSCALL_DEFINE3(faccessat, int, dfd, const char __user *, filename, int, mode)
+ {
+-	return do_faccessat(dfd, filename, mode);
++	return do_faccessat(dfd, filename, mode, 0);
++}
++
++SYSCALL_DEFINE4(faccessat2, int, dfd, const char __user *, filename, int, mode,
++		int, flags)
++{
++	return do_faccessat(dfd, filename, mode, flags);
+ }
+ 
+ SYSCALL_DEFINE2(access, const char __user *, filename, int, mode)
+ {
+-	return do_faccessat(AT_FDCWD, filename, mode);
++	return do_faccessat(AT_FDCWD, filename, mode, 0);
+ }
+ 
+ int ksys_chdir(const char __user *filename)
+diff --git a/include/linux/syscalls.h b/include/linux/syscalls.h
+index 895ff567a..5fe3a4b7d 100644
+--- a/include/linux/syscalls.h
++++ b/include/linux/syscalls.h
+@@ -1228,11 +1228,11 @@ static inline int ksys_chmod(const char __user *filename, umode_t mode)
+ 	return do_fchmodat(AT_FDCWD, filename, mode);
+ }
+ 
+-extern long do_faccessat(int dfd, const char __user *filename, int mode);
++extern long do_faccessat(int dfd, const char __user *filename, int mode, int flags);
+ 
+ static inline long ksys_access(const char __user *filename, int mode)
+ {
+-	return do_faccessat(AT_FDCWD, filename, mode);
++	return do_faccessat(AT_FDCWD, filename, mode, 0);
+ }
+ 
+ extern int do_fchownat(int dfd, const char __user *filename, uid_t user,
+diff --git a/include/uapi/asm-generic/unistd.h b/include/uapi/asm-generic/unistd.h
+index be311b944..92ac90c9f 100644
+--- a/include/uapi/asm-generic/unistd.h
++++ b/include/uapi/asm-generic/unistd.h
+@@ -741,8 +741,11 @@ __SYSCALL(__NR_pidfd_send_signal, sys_pidfd_send_signal)
+ #define __NR_pidfd_open 434
+ __SYSCALL(__NR_pidfd_open, sys_pidfd_open)
+ 
++#define __NR_faccessat2 439
++__SYSCALL(__NR_faccessat2, sys_faccessat2)
++
+ #undef __NR_syscalls
+-#define __NR_syscalls 435
++#define __NR_syscalls 440
+ 
+ /*
+  * 32 bit systems traditionally used different
+diff --git a/include/uapi/linux/fcntl.h b/include/uapi/linux/fcntl.h
+index a2f8658f1..211203338 100644
+--- a/include/uapi/linux/fcntl.h
++++ b/include/uapi/linux/fcntl.h
+@@ -80,6 +80,12 @@
+                                            openat should use the current
+                                            working directory. */
+ #define AT_SYMLINK_NOFOLLOW	0x100   /* Do not follow symbolic links.  */
++/*
++ * AT_REMOVEDIR and AT_EACCESS share a value. AT_EACCESS is only meaningful to
++ * faccessat and AT_REMOVEDIR only to unlinkat, so the overlap is harmless.
++ */
++#define AT_EACCESS		0x200	/* Test access permitted for
++                                           effective IDs, not real IDs.  */
+ #define AT_REMOVEDIR		0x200   /* Remove directory instead of
+                                            unlinking file.  */
+ #define AT_SYMLINK_FOLLOW	0x400   /* Follow symbolic links.  */
