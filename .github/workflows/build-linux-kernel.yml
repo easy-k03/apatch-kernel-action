@@ -1,0 +1,295 @@
+name: Build Linux kernel (switch_root)
+
+# Linux-only kernel. No KernelSU, no APatch. Boots a rootfs on the super
+# partition and switch_root's into it; the init that does that lives in the
+# rootfs, so this workflow only builds and packages the kernel.
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_lxc:
+        description: Enable Docker / LXC / cgroupv2 / KVM / btrfs / NTFS configs
+        type: boolean
+        default: true
+      kernel_url:
+        description: Kernel source repository
+        required: false
+        default: https://github.com/youngguo18/android_kernel_OPPO_sm8250
+      kernel_ref:
+        description: Kernel branch, tag, or commit
+        required: false
+        default: "14.1"
+      defconfig:
+        description: Defconfig under arch/arm64/configs
+        required: false
+        default: vendor/sm8250_defconfig
+      clang_version:
+        description: AOSP Clang prebuilt (r450784e is the 4.19-era LLVM on master-kernel-build-2022)
+        required: false
+        default: clang-r450784e
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-kernel-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Linux kernel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    defaults:
+      run:
+        working-directory: kernel-src
+    env:
+      ARCH: arm64
+      SUBARCH: arm64
+      KERNEL_URL: ${{ inputs.kernel_url }}
+      KERNEL_REF: ${{ inputs.kernel_ref }}
+      KERNEL_DEFCONFIG: ${{ inputs.defconfig }}
+      CLANG_VERSION: ${{ inputs.clang_version }}
+      ENABLE_LXC: ${{ inputs.enable_lxc }}
+    steps:
+      - name: Free disk space
+        working-directory: ${{ github.workspace }}
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          sudo apt-get clean
+          df -h
+
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+        with:
+          path: action
+          fetch-depth: 1
+
+      - name: Checkout kernel
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${KERNEL_REF}" "${KERNEL_URL}" kernel-src
+          test -f "kernel-src/arch/arm64/configs/${KERNEL_DEFCONFIG}"
+
+      - name: Apply local kernel patches
+        working-directory: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          patches=("${GITHUB_WORKSPACE}/action/patches/"*.patch)
+          if [ ${#patches[@]} -eq 0 ]; then
+            echo "No local patches"
+            exit 0
+          fi
+          git -C kernel-src apply --check -p1 "${patches[@]}"
+          git -C kernel-src apply -p1 "${patches[@]}"
+          echo "Applied ${#patches[@]} patch(es)"
+
+      - name: Install host packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libelf-dev \
+            libncurses-dev libssl-dev python3 python3-pip zip unzip \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+            device-tree-compiler rsync wget ca-certificates xz-utils
+
+      - name: Cache Clang
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/kernel-src/toolchain/clang
+          key: aosp-clang-${{ env.CLANG_VERSION }}
+
+      - name: Install AOSP Clang
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p toolchain
+          # clang-r450784* lives on master-kernel-build-2022; newer tags are on main.
+          # The bare master/main branch rejects +archive requests for this path.
+          case "${CLANG_VERSION}" in
+            clang-r450784*) CLANG_BRANCH="master-kernel-build-2022" ;;
+            clang-r416183*|clang-r383902*) CLANG_BRANCH="master-kernel-build-2021" ;;
+            clang-r487747*) CLANG_BRANCH="main-kernel-build-2023" ;;
+            *) CLANG_BRANCH="main" ;;
+          esac
+          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/${CLANG_BRANCH}/${CLANG_VERSION}.tar.gz"
+          echo "Fetching ${URL}"
+          curl -fL --retry 5 --retry-delay 5 -o /tmp/clang.tar.gz "${URL}"
+          mkdir -p toolchain/clang
+          tar -xzf /tmp/clang.tar.gz -C toolchain/clang
+          rm -f /tmp/clang.tar.gz
+
+      - name: Setup toolchain env
+        run: |
+          set -euo pipefail
+          CLANG_PATH="${GITHUB_WORKSPACE}/kernel-src/toolchain/clang/bin"
+          test -x "${CLANG_PATH}/clang"
+          echo "PATH=${CLANG_PATH}:${PATH}" >> "${GITHUB_ENV}"
+          echo "CLANG_PATH=${CLANG_PATH}" >> "${GITHUB_ENV}"
+          "${CLANG_PATH}/clang" --version | head -n 1
+
+      - name: Stub KernelSU
+        # The tree sources drivers/kernelsu/Kconfig unconditionally, and
+        # drivers/kernelsu is a dangling symlink. This build never integrates
+        # KernelSU, so give kconfig an empty definition.
+        run: |
+          set -euo pipefail
+          rm -rf drivers/kernelsu
+          mkdir -p drivers/kernelsu
+          printf 'config KSU\n\ttristate "KernelSU"\n' > drivers/kernelsu/Kconfig
+          # Compile nothing. Referencing kernelsu.o without a source file makes
+          # the build fail with "No rule to make target kernelsu.o".
+          printf 'obj-y +=\n' > drivers/kernelsu/Makefile
+
+      - name: Install config fragments
+        run: |
+          set -euo pipefail
+          mkdir -p kernel/configs
+          cp "${GITHUB_WORKSPACE}/action/kernel/configs/linux-vt.config" kernel/configs/linux-vt.config
+          if [ "${ENABLE_LXC}" = "true" ]; then
+            cp "${GITHUB_WORKSPACE}/action/kernel/configs/docker-lxc.config" kernel/configs/docker-lxc.config
+          fi
+          # Drop the stock "explicitly disabled" lines so merge_config does not
+          # warn-and-override them back off before olddefconfig.
+          DEF="arch/arm64/configs/${KERNEL_DEFCONFIG}"
+          sed -i \
+            -e '/^# CONFIG_VT is not set$/d' \
+            -e '/^# CONFIG_PID_NS is not set$/d' \
+            -e '/^CONFIG_KPROBES=n$/d' \
+            -e '/^CONFIG_HAVE_KPROBES=n$/d' \
+            -e '/^CONFIG_KPROBE_EVENTS=n$/d' \
+            -e '/^CONFIG_KPROBE_EVENT=n$/d' \
+            "${DEF}"
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          MAKE=(
+            make
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CC=clang
+            LD=ld.lld
+            AR=llvm-ar
+            NM=llvm-nm
+            OBJCOPY=llvm-objcopy
+            OBJDUMP=llvm-objdump
+            STRIP=llvm-strip
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi-
+          )
+          "${MAKE[@]}" "${KERNEL_DEFCONFIG}"
+
+          # The defconfig forces CONFIG_KSU=y and the hooks in fs/ are not
+          # stubbed, so vmlinux fails to link on ksu_handle_* unless it is off.
+          ./scripts/config --file out/.config --disable KSU
+
+          FRAGS=("kernel/configs/linux-vt.config")
+          if [ "${ENABLE_LXC}" = "true" ]; then
+            FRAGS+=("kernel/configs/docker-lxc.config")
+          fi
+          scripts/kconfig/merge_config.sh -m -O out out/.config "${FRAGS[@]}"
+          "${MAKE[@]}" olddefconfig
+
+          # Drop the defconfig's own suffix so the built version reads
+          # 4.19.321-linux instead of 4.19.321-Bigshot-linux.
+          ./scripts/config --file out/.config --set-str LOCALVERSION ""
+          "${MAKE[@]}" olddefconfig
+
+          echo "===== requested symbols ====="
+          ./scripts/config --file out/.config --state \
+            VT VT_CONSOLE FB FRAMEBUFFER_CONSOLE \
+            CGROUP_PIDS CGROUP_DEVICE PID_NS IPC_NS USER_NS \
+            BRIDGE_NETFILTER IP6_NF_NAT NF_TABLES BTRFS_FS \
+            DEVTMPFS KVM IPVLAN MACVLAN VXLAN BLK_DEV_THROTTLING \
+            KALLSYMS_ALL KSU KPROBES NTFS_FS OVERLAY_FS || true
+
+      - name: Build kernel
+        run: |
+          set -euo pipefail
+          export KBUILD_BUILD_USER=github
+          export KBUILD_BUILD_HOST=actions
+          export LOCALVERSION=-linux
+          set +e
+          make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
+            OBJCOPY=llvm-objcopy OBJDUMP=llvm-objdump STRIP=llvm-strip \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            -j"$(nproc)" Image dtbs dtbo.img 2>&1 | tee /tmp/build.log
+          status=${PIPESTATUS[0]}
+          set -e
+          if [ "${status}" -ne 0 ]; then
+            echo "===== first compiler errors ====="
+            grep -n -m 40 -E 'error:|Error |fatal error' /tmp/build.log || tail -n 80 /tmp/build.log
+            exit "${status}"
+          fi
+
+          ls -lh out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz || true
+          test -f out/arch/arm64/boot/Image
+
+      - name: Package AnyKernel3
+        run: |
+          set -euo pipefail
+          AK_SRC="anykernel"
+          if [ ! -f "${AK_SRC}/anykernel.sh" ] || [ ! -d "${AK_SRC}/tools" ]; then
+            echo "Tree AnyKernel3 is incomplete; fetching osm0sis/AnyKernel3"
+            rm -rf /tmp/AnyKernel3
+            git clone --depth 1 https://github.com/osm0sis/AnyKernel3 /tmp/AnyKernel3
+            AK_SRC=/tmp/AnyKernel3
+            if [ -f anykernel/anykernel.sh ]; then
+              cp anykernel/anykernel.sh "${AK_SRC}/anykernel.sh"
+            fi
+          fi
+
+          rm -rf out/ak3
+          mkdir -p out/ak3
+          cp -a "${AK_SRC}/." out/ak3/
+          # zip.sh in this tree flashes a raw Image (not Image.gz-dtb)
+          cp -f out/arch/arm64/boot/Image out/ak3/Image
+          if [ -f out/arch/arm64/boot/dtbo.img ]; then
+            cp -f out/arch/arm64/boot/dtbo.img out/ak3/dtbo.img
+          fi
+          # concatenated vendor DTB, used when the boot header splits kernel/dtb
+          if compgen -G "out/arch/arm64/boot/dts/vendor/qcom/kona*.dtb" > /dev/null; then
+            cat out/arch/arm64/boot/dts/vendor/qcom/kona*.dtb > out/ak3/dtb
+          fi
+          if [ -f out/arch/arm64/boot/Image.gz ]; then
+            cp -f out/arch/arm64/boot/Image.gz out/ak3/Image.gz
+          else
+            gzip -c out/arch/arm64/boot/Image > out/ak3/Image.gz
+          fi
+
+          DATE="$(date -u +%Y%m%d-%H%M)"
+          ZIP="Bigshot-sm8250-linux-${DATE}.zip"
+          (
+            cd out/ak3
+            zip -r9 "../${ZIP}" . \
+              -x '*.git*' -x '*.placeholder' -x 'README*' -x 'LICENSE'
+          )
+          ls -lh "out/${ZIP}"
+          echo "ZIP_NAME=${ZIP}" >> "${GITHUB_ENV}"
+
+      - name: Upload AnyKernel3
+        uses: actions/upload-artifact@v4
+        with:
+          name: AnyKernel3-${{ env.ZIP_NAME }}
+          path: kernel-src/out/${{ env.ZIP_NAME }}
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Image and config
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-kernel-image-${{ github.run_id }}
+          path: |
+            kernel-src/out/arch/arm64/boot/Image
+            kernel-src/out/.config
+          if-no-files-found: error
+          retention-days: 7
