@@ -215,7 +215,7 @@ jobs:
           set -euo pipefail
           export KBUILD_BUILD_USER=github
           export KBUILD_BUILD_HOST=actions
-          export LOCALVERSION=-linux
+          export LOCALVERSION="-easyk03-linux-$(git rev-parse --short HEAD)"
           set +e
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
