@@ -1,0 +1,43 @@
+From: easyk03 <easyk03@local>
+Subject: [PATCH] printk: ignore the printk.disable_uart cmdline parameter
+
+Qualcomm bootloaders append printk.disable_uart=1 to the kernel cmdline on
+user builds. The Android vendor trees act on it by skipping the console that
+carries CON_CONSDEV, which kills UART output no matter what console= says.
+
+This 4.19 tree never grew that parameter, so the token is reported as an
+unknown parameter and the console is left enabled. Register it as a no-op so
+the warning goes away. It cannot simply be forced off: parse_args() walks the
+cmdline left to right and the bootloader's copy is appended last, so a =0
+placed in the boot image is overwritten.
+
+diff --git a/kernel/printk/printk.c b/kernel/printk/printk.c
+index cb4913f4c..7271e0f43 100644
+--- a/kernel/printk/printk.c
++++ b/kernel/printk/printk.c
+@@ -1274,6 +1274,25 @@ static inline void boot_delay_msec(int level)
+ static bool printk_time = IS_ENABLED(CONFIG_PRINTK_TIME);
+ module_param_named(time, printk_time, bool, S_IRUGO | S_IWUSR);
+ 
++/*
++ * Vendor bootloaders append printk.disable_uart=1, which the Android trees
++ * honour by skipping the UART console. This tree has no such parameter, so the
++ * token is unknown and the console stays up. Swallow it so the boot log stays
++ * quiet about it and a later =0 on the cmdline cannot be relied on: the
++ * bootloader's copy is appended last and would win.
++ */
++static int printk_disable_uart_set(const char *val, const struct kernel_param *kp)
++{
++	return 0;
++}
++static const struct kernel_param_ops printk_disable_uart_ops = {
++	.set = printk_disable_uart_set,
++};
++#undef MODULE_PARAM_PREFIX
++#define MODULE_PARAM_PREFIX "printk."
++module_param_cb(disable_uart, &printk_disable_uart_ops, NULL, 0000);
++#undef MODULE_PARAM_PREFIX
++
+ static size_t print_time(u64 ts, char *buf)
+ {
+ 	unsigned long rem_nsec;
