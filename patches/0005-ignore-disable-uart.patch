@@ -15,7 +15,7 @@ diff --git a/kernel/printk/printk.c b/kernel/printk/printk.c
 index cb4913f4c..7271e0f43 100644
 --- a/kernel/printk/printk.c
 +++ b/kernel/printk/printk.c
-@@ -1274,6 +1274,25 @@ static inline void boot_delay_msec(int level)
+@@ -1274,6 +1274,30 @@ static inline void boot_delay_msec(int level)
  static bool printk_time = IS_ENABLED(CONFIG_PRINTK_TIME);
  module_param_named(time, printk_time, bool, S_IRUGO | S_IWUSR);
  
@@ -37,7 +37,13 @@ index cb4913f4c..7271e0f43 100644
 +#define MODULE_PARAM_PREFIX "printk."
 +module_param_cb(disable_uart, &printk_disable_uart_ops, NULL, 0000);
 +#undef MODULE_PARAM_PREFIX
++#ifdef MODULE
++#define MODULE_PARAM_PREFIX /* empty */
++#else
++#define MODULE_PARAM_PREFIX KBUILD_MODNAME "."
++#endif
 +
  static size_t print_time(u64 ts, char *buf)
  {
  	unsigned long rem_nsec;
+
