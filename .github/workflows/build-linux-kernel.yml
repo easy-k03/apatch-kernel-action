@@ -215,7 +215,10 @@ jobs:
           set -euo pipefail
           export KBUILD_BUILD_USER=github
           export KBUILD_BUILD_HOST=actions
-          export LOCALVERSION="-easyk03-linux-$(git rev-parse --short HEAD)"
+          # The kernel tree is the same commit across builds that only change
+          # these config fragments, so tag the version with this repo's commit
+          # or every build prints the same string and cannot be told apart.
+          export LOCALVERSION="-easyk03-linux-$(git -C "${GITHUB_WORKSPACE}/action" rev-parse --short HEAD)"
           set +e
           make O=out ARCH=arm64 LLVM=1 LLVM_IAS=1 \
             CC=clang LD=ld.lld AR=llvm-ar NM=llvm-nm \
