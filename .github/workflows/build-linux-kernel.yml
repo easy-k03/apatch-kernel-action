@@ -11,10 +11,14 @@ on:
         description: Enable Docker / LXC / cgroupv2 / KVM / btrfs / NTFS configs
         type: boolean
         default: true
+      enable_alpine:
+        description: Enable the Alpine rootfs options (swap, squashfs, xfs, cryptsetup, wireguard)
+        type: boolean
+        default: true
       kernel_url:
         description: Kernel source repository
         required: false
-        default: https://github.com/youngguo18/android_kernel_OPPO_sm8250
+        default: https://github.com/easy-k03/android_kernel_OPPO_sm8250
       kernel_ref:
         description: Kernel branch, tag, or commit
         required: false
@@ -51,6 +55,7 @@ jobs:
       KERNEL_DEFCONFIG: ${{ inputs.defconfig }}
       CLANG_VERSION: ${{ inputs.clang_version }}
       ENABLE_LXC: ${{ inputs.enable_lxc }}
+      ENABLE_ALPINE: ${{ inputs.enable_alpine }}
     steps:
       - name: Free disk space
         working-directory: ${{ github.workspace }}
@@ -153,6 +158,9 @@ jobs:
           if [ "${ENABLE_LXC}" = "true" ]; then
             cp "${GITHUB_WORKSPACE}/action/kernel/configs/docker-lxc.config" kernel/configs/docker-lxc.config
           fi
+          if [ "${ENABLE_ALPINE}" = "true" ]; then
+            cp "${GITHUB_WORKSPACE}/action/kernel/configs/alpine.config" kernel/configs/alpine.config
+          fi
           # Drop the stock "explicitly disabled" lines so merge_config does not
           # warn-and-override them back off before olddefconfig.
           DEF="arch/arm64/configs/${KERNEL_DEFCONFIG}"
@@ -194,6 +202,9 @@ jobs:
           if [ "${ENABLE_LXC}" = "true" ]; then
             FRAGS+=("kernel/configs/docker-lxc.config")
           fi
+          if [ "${ENABLE_ALPINE}" = "true" ]; then
+            FRAGS+=("kernel/configs/alpine.config")
+          fi
           scripts/kconfig/merge_config.sh -m -O out out/.config "${FRAGS[@]}"
           "${MAKE[@]}" olddefconfig
 
@@ -208,7 +219,8 @@ jobs:
             CGROUP_PIDS CGROUP_DEVICE PID_NS IPC_NS USER_NS \
             BRIDGE_NETFILTER IP6_NF_NAT NF_TABLES BTRFS_FS \
             DEVTMPFS KVM IPVLAN MACVLAN VXLAN BLK_DEV_THROTTLING \
-            KALLSYMS_ALL KSU KPROBES NTFS_FS OVERLAY_FS || true
+            KALLSYMS_ALL KSU KPROBES NTFS_FS OVERLAY_FS \
+            SWAP SYSVIPC SQUASHFS XFS_FS DM_CRYPT WIREGUARD || true
 
       - name: Build kernel
         run: |
